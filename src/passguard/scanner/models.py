@@ -9,6 +9,7 @@ MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 1000
 MAX_FINDINGS = 1000
 SCANNER_VERSION = "8.30.1"
+FindingKind = Literal["password", "private_key", "token", "credential"]
 
 
 class SafeModel(BaseModel):
@@ -22,7 +23,7 @@ class Finding(SafeModel):
     line: int = Field(ge=1, le=MAX_FILE_BYTES + 1)
     end_line: int = Field(ge=1, le=MAX_FILE_BYTES + 1)
     rule_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
-    kind: Literal["password", "private_key", "token", "credential"]
+    kind: FindingKind
     severity: Literal["high"] = "high"
     status: Literal["suspected"] = "suspected"
 

@@ -5,12 +5,13 @@ import { useAuth } from '../auth';
 import { Alert, Badge, Button, dateTime, Empty, ErrorState, Loading, PageTitle, useResource } from '../components';
 import type { ScanReport, ScanSummary } from '../types';
 import { kindNames } from '../types';
+import { PlanCard } from './PlanCard';
 
 const MAX_UPLOAD = 5 * 1024 * 1024;
 const PAGE_SIZE = 10;
 
 function Report({ id }: { id: string }) {
-  const { api } = useAuth();
+  const { api, user } = useAuth();
   const validId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
   const load = useCallback((signal: AbortSignal) => validId ? api.request<ScanReport>('/scans/' + id, { signal }) : Promise.reject(new Error('Invalid identifier')), [api, id, validId]);
   const state = useResource(load);
@@ -32,6 +33,7 @@ function Report({ id }: { id: string }) {
         {findings.length ? <div className="table-wrap"><table className="findings-table"><thead><tr><th>Файл и строка</th><th>Тип</th><th>Правило</th><th>Статус</th></tr></thead><tbody>{findings.map(finding => <tr key={finding.id}><td><span className="finding-path">{finding.path}</span><span className="finding-location">Строка {finding.line}{finding.end_line !== finding.line ? `–${finding.end_line}` : ''}<span>·</span>{finding.file_id}</span></td><td><span className="type-chip"><KeyIcon kind={finding.kind} />{kindNames[finding.kind]}</span></td><td><code className="rule-name">{finding.rule_id}</code></td><td><Badge tone="warning">Проверить</Badge></td></tr>)}</tbody></table></div> : <Empty icon={<FileCheck2 size={27} />} title={search ? 'Совпадений по фильтру нет' : 'Список находок пуст'}>{search ? 'Попробуйте другой запрос.' : 'Сохраните отчёт как результат проверки снимка исходников.'}</Empty>}
       </section>
       {report.result.skipped_files.length > 0 && <details className="card skipped-files"><summary>Пропущенные файлы <span className="count-pill">{report.result.skipped_files.length}</span></summary><ul>{report.result.skipped_files.map(file => <li key={file.file_id}><code>{file.path}</code><span>Бинарный файл или не UTF-8</span></li>)}</ul></details>}
+      {report.findings_count > 0 && user && user.role !== 'auditor' && <PlanCard reportId={report.id} />}
       <div className="workspace-note"><ShieldAlert size={17} /><p>Совпадение требует проверки человеком. Отчёт содержит путь, строку и тип находки; значения секретов и фрагменты исходников в него не включаются.</p></div>
       <div className="report-reference">Проверка <code>{report.id}</code></div>
     </>}

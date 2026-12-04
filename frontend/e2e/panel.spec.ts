@@ -123,6 +123,7 @@ test('operator uploads a ZIP and exports findings without secret values or HTML 
   await page.getByRole('button', { name: 'Проверить исходники', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Отчёт по исходникам' })).toBeVisible();
   await expect(page.getByText(filename, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Составить план замены' })).toBeVisible();
   reportId = new URL(page.url()).hash.split('/').pop()!;
   expect(await page.locator('img[onerror]').count()).toBe(0);
   expect(await page.evaluate(() => 'injected' in window)).toBe(false);
@@ -147,9 +148,13 @@ test('auditor reads reports and audit while scan writes remain forbidden', async
   await expect(page.getByLabel('ZIP с исходниками', { exact: true })).toHaveCount(0);
   await page.goto('/#/scans/' + reportId);
   await expect(page.getByRole('heading', { name: 'Отчёт по исходникам' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /^Находки/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Составить план замены' })).toHaveCount(0);
   const me = await page.request.get(prefix + '/auth/me'); const csrf = (await me.json()).csrf_token;
   const write = await page.request.post(prefix + '/scans', { headers: { 'X-CSRF-Token': csrf, 'Content-Type': 'application/zip' }, data: Buffer.from('not-a-zip') });
   expect(write.status()).toBe(403);
+  const plan = await page.request.post(`${prefix}/scans/${reportId}/plan`, { headers: { 'X-CSRF-Token': csrf } });
+  expect(plan.status()).toBe(403);
   await page.getByRole('link', { name: 'Журнал действий', exact: true }).click();
   await expect(page.getByRole('table')).toBeVisible();
   await page.getByRole('button', { name: 'Подробнее', exact: true }).first().click();

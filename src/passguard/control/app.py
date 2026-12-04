@@ -18,6 +18,7 @@ from passguard.database import DatabaseUnavailable
 from passguard.vault_client import VaultClient, VaultDenied, VaultError, VaultUnavailable
 from passguard.control.models import AuthView, ChangePasswordRequest, CreateUserRequest, LoginRequest, RotationRequest, UpdateUserRequest, UserListView, UserView
 from passguard.control.models import ScanListView, ScanReportView
+from passguard.control.planner import OllamaPlanner, ReplacementPlan
 from passguard.control.repository import ControlError, ControlRepository, Identity
 from passguard.control.panel import mount_panel
 from passguard.control.security import COOKIE_NAME, COOKIE_PATH, SecuritySettings, valid_csrf
@@ -29,6 +30,7 @@ from passguard.scanner.upload import read_archive
 def create_app(repository=None, vault=None, security: SecuritySettings | None = None, probe=None, scanner=None, panel_dir: Path | None = None) -> FastAPI:
     security = security or SecuritySettings.from_env()
     scan_lock = Lock()
+    plan_lock = Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -41,6 +43,7 @@ def create_app(repository=None, vault=None, security: SecuritySettings | None = 
         else:
             app.state.repository, app.state.vault = repository, vault
         app.state.scanner = scanner or ScannerClient()
+        app.state.planner = OllamaPlanner.from_env()
         with httpx.Client(base_url=os.getenv("DEMO_URL", "http://demo:8001"), timeout=8, trust_env=False) as demo:
             def default_probe():
                 try:
@@ -56,6 +59,8 @@ def create_app(repository=None, vault=None, security: SecuritySettings | None = 
                     owned_vault.close()
                 if scanner is None:
                     app.state.scanner.close()
+                if app.state.planner is not None:
+                    app.state.planner.close()
 
     app = FastAPI(title="PassGuard — управляющий API", version="0.4.0", lifespan=lifespan)
 
@@ -237,6 +242,31 @@ def create_app(repository=None, vault=None, security: SecuritySettings | None = 
     @app.get(prefix + "/scans/{scan_id}", response_model=ScanReportView, summary="Очищенный отчёт сканирования")
     def scan_report(scan_id: UUID, request: Request, _: Annotated[Identity, Depends(any_user)]):
         return request.app.state.repository.scan_report(scan_id)
+
+    @app.post(prefix + "/scans/{scan_id}/plan", response_model=ReplacementPlan, summary="Подготовить план замены по находкам")
+    def scan_plan(scan_id: UUID, request: Request, identity: Annotated[Identity, Depends(operators)]):
+        repo = request.app.state.repository
+        report = ScanReportView.model_validate(repo.scan_report(scan_id))
+        if not report.result.findings:
+            raise ControlError(409, "scan_without_findings", "В отчёте нет находок для составления плана.")
+        planner = request.app.state.planner
+        if planner is None:
+            raise ControlError(503, "assistant_disabled", "Подключите Ollama по инструкции в README PassGuard.")
+        if not plan_lock.acquire(blocking=False):
+            raise ControlError(429, "assistant_busy", "Модель составляет другой план. Повторите запрос чуть позже.")
+
+        details = {"scan_id": str(scan_id), "findings_count": len(report.result.findings)}
+        try:
+            repo.audit(identity.user, "scans.plan", "started", details)
+            plan = planner.generate(report.result)
+        except ControlError as error:
+            repo.audit(identity.user, "scans.plan", "failed", {**details, "code": error.code})
+            raise
+        else:
+            repo.audit(identity.user, "scans.plan", "success", details)
+            return plan
+        finally:
+            plan_lock.release()
 
     mount_panel(app, panel_dir)
     return app

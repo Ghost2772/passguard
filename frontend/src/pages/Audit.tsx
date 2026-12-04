@@ -10,6 +10,7 @@ const actionNames: Record<string, string> = {
   'auth.rate_limited': 'Ограничение попыток входа', 'users.bootstrap': 'Создание администратора',
   'users.create': 'Создание пользователя', 'users.update': 'Изменение доступа', 'access.denied': 'Отказ в доступе',
   'csrf.denied': 'Отклонение запроса', 'secrets.rotate': 'Замена пароля базы', 'checks.demo': 'Проверка приложения', 'scans.create': 'Проверка исходников',
+  'scans.plan': 'План замены по находкам',
 };
 const outcomeNames: Record<string, string> = { success: 'Успешно', denied: 'Отказано', started: 'Начато', failed: 'Ошибка', unknown: 'Не подтверждено' };
 const detailNames: Record<string, string> = { operation_id: 'Операция', secret_id: 'Секрет', scan_id: 'Проверка', user_id: 'Пользователь', reason: 'Причина', role: 'Роль', active: 'Доступ включён', route: 'Запрошенная операция', code: 'Код результата', files_scanned: 'Проверено файлов', findings_count: 'Находок', skipped_count: 'Пропущено файлов' };

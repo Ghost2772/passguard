@@ -17,3 +17,17 @@
 .user-meta strong{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:600px){.user-meta strong{max-width:110px}.topbar-user{flex-shrink:0}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+.plan-card { margin-top: 16px; }
+.plan-card .card-heading p, .plan-content > p { margin-top: 5px; color: var(--muted); font-size: 12px; }
+.plan-content { padding: 18px 24px; border-top: 1px solid var(--border); }
+.plan-content .alert { margin: 0; }
+.plan-groups { margin: 12px 0 0; padding-left: 20px; }
+.plan-groups > li + li { margin-top: 16px; }
+.plan-groups h4 { margin: 0; font-size: 13px; }
+.plan-groups ol { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.plan-groups ol li + li { margin-top: 5px; }
+
+@media (max-width: 600px) {
+  .plan-content { padding: 16px 20px; }
+}
