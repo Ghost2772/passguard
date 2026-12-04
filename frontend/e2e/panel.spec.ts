@@ -57,7 +57,7 @@ test.afterAll(async () => {
     await admin.dispose();
   }
   const directory = resolve('..', 'reports'); await mkdir(directory, { recursive: true });
-  await writeFile(resolve(directory, 'panel-browser.json'), JSON.stringify({ status: Object.keys(checks).length === 5 && Object.values(checks).every(Boolean) ? 'passed' : 'failed', checked_at: new Date().toISOString(), checks }, null, 2));
+  await writeFile(resolve(directory, 'panel-browser.json'), JSON.stringify({ status: Object.keys(checks).length === 6 && Object.values(checks).every(Boolean) ? 'passed' : 'failed', checked_at: new Date().toISOString(), checks }, null, 2));
 });
 
 test('administrator rotates once after a lost response and manages user access', async ({ page }) => {
@@ -108,6 +108,43 @@ test('administrator rotates once after a lost response and manages user access',
   await page.getByRole('link', { name: 'Журнал действий', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Журнал действий' })).toBeVisible();
   checks.admin_rotation_retry_and_user_management = true;
+});
+
+test('administrator records, replaces and reveals a service secret', async ({ page }) => {
+  await login(page, 'admin');
+  await page.getByRole('link', { name: 'Секреты', exact: true }).click();
+  await page.getByRole('button', { name: 'Добавить секрет', exact: true }).click();
+  const name = 'ui-smtp-' + randomBytes(5).toString('hex');
+  const firstValue = randomBytes(24).toString('base64url');
+  const newValue = randomBytes(24).toString('base64url');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Имя секрета').fill(name);
+  await dialog.getByLabel('Значение секрета', { exact: true }).fill(firstValue);
+  const first = page.waitForResponse(response => response.url().endsWith('/secrets/kv') && response.request().method() === 'POST');
+  await dialog.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  const created = await first;
+  requireStatus(created.status(), 201);
+  expect(Object.keys(await created.json()).sort()).toEqual(['name', 'updated_at', 'version']);
+  await page.getByRole('button', { name: `Открыть секрет ${name}` }).click();
+  await dialog.getByLabel('Новое значение', { exact: true }).fill(newValue);
+  const second = page.waitForResponse(response => response.url().endsWith('/secrets/kv/' + name) && response.request().method() === 'PATCH');
+  await dialog.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  const updated = await second;
+  requireStatus(updated.status(), 200);
+  expect((await updated.json()).version).toBe(2);
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: `Открыть секрет ${name}` }).click();
+  await expect(dialog.getByText('2', { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel('Новое значение', { exact: true })).toHaveValue('');
+  expect(await page.locator('body').innerText()).not.toContain(firstValue);
+  expect(await page.locator('body').innerText()).not.toContain(newValue);
+  await dialog.getByRole('button', { name: 'Показать значение', exact: true }).click();
+  await dialog.getByLabel('Пароль от PassGuard', { exact: true }).fill(users.admin.password);
+  await dialog.getByRole('button', { name: 'Показать', exact: true }).click();
+  await expect(dialog.getByText(newValue, { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Скрыть значение', exact: true }).click();
+  await expect(dialog.getByText(newValue, { exact: true })).toHaveCount(0);
+  checks.service_secret_create_and_update = true;
 });
 
 test('operator uploads a ZIP and exports findings without secret values or HTML execution', async ({ page }) => {

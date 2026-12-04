@@ -78,23 +78,26 @@ class ControlRepository:
         with self.connection() as connection:
             connection.execute("SELECT id FROM control.users LIMIT 1")
 
+    @staticmethod
+    def _authentication_failures(connection, key: str) -> int:
+        # Serialize attempts against the same limit across requests and workers.
+        connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("login:" + key,))
+        connection.execute(
+            "INSERT INTO control.login_failures (peer) VALUES (%s) ON CONFLICT DO NOTHING", (key,)
+        )
+        connection.execute(
+            "UPDATE control.login_failures SET failures=0,window_start=now() "
+            "WHERE peer=%s AND window_start < now()-interval '15 minutes'", (key,)
+        )
+        return connection.execute(
+            "SELECT failures FROM control.login_failures WHERE peer=%s FOR UPDATE", (key,)
+        ).fetchone()["failures"]
+
     def login(self, username: str, password: str, peer: str, session_seconds: int) -> LoginResult:
         error = None
         result = None
         with self.connection() as connection:
-            # Serialize attempts from one peer so concurrent requests cannot
-            # bypass the database-backed rate limit.
-            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("login:" + peer,))
-            connection.execute(
-                "INSERT INTO control.login_failures (peer) VALUES (%s) ON CONFLICT DO NOTHING", (peer,)
-            )
-            connection.execute(
-                "UPDATE control.login_failures SET failures=0,window_start=now() "
-                "WHERE peer=%s AND window_start < now()-interval '15 minutes'", (peer,)
-            )
-            attempts = connection.execute(
-                "SELECT failures FROM control.login_failures WHERE peer=%s FOR UPDATE", (peer,)
-            ).fetchone()["failures"]
+            attempts = self._authentication_failures(connection, peer)
             if attempts >= 10:
                 self._audit(connection, None, "auth.rate_limited", "denied")
                 error = ControlError(429, "rate_limited", "Слишком много попыток входа. Повтори позже")
@@ -120,6 +123,29 @@ class ControlRepository:
         if error:
             raise error
         return result
+
+    def confirm_secret_access(self, actor: Identity, password: str, name: str) -> None:
+        user_id = actor.user["id"]
+        key = f"secret-reveal:{user_id}"
+        with self.connection() as connection:
+            if self._authentication_failures(connection, key) >= 10:
+                error = ControlError(429, "rate_limited", "Слишком много попыток подтверждения. Повторите позже.")
+            else:
+                row = connection.execute(
+                    "SELECT u.password_hash FROM control.sessions s JOIN control.users u ON u.id=s.user_id "
+                    "WHERE s.token_hash=%s AND u.id=%s AND s.expires_at>now() AND u.active=true AND u.role='admin'",
+                    (actor.session_hash, user_id),
+                ).fetchone()
+                if row is None:
+                    error = ControlError(401, "authentication_required", "Требуется вход в систему")
+                elif verify_password(password, row["password_hash"]):
+                    connection.execute("DELETE FROM control.login_failures WHERE peer=%s", (key,))
+                    return
+                else:
+                    connection.execute("UPDATE control.login_failures SET failures=failures+1 WHERE peer=%s", (key,))
+                    error = ControlError(400, "invalid_current_password", "Пароль от PassGuard не принят.")
+            self._audit(connection, actor.user, "secrets.kv.reveal", "denied", {"secret_id": name, "code": error.code})
+        raise error
 
     def authenticate(self, token: str | None) -> Identity | None:
         if not token or not 20 <= len(token) <= 200:

@@ -3,12 +3,13 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 import pytest
 
 from passguard.control.app import create_app
 from passguard.control.repository import ControlError, Identity, LoginResult
 from passguard.control.security import COOKIE_NAME, COOKIE_PATH, SecuritySettings
-from passguard.vault_client import VaultUnavailable
+from passguard.vault_client import VaultUnavailable, VaultVersionConflict
 
 
 PREFIX = COOKIE_PATH
@@ -155,3 +156,106 @@ def test_password_change_and_logout_clear_the_scoped_cookie():
         assert response.status_code == 204
         assert "Max-Age=0" in response.headers["set-cookie"]
         repo.change_password.assert_called_once()
+
+
+def test_service_secret_writes_return_and_audit_only_metadata():
+    client, repo, vault = make_client()
+    name = "store-smtp"
+    value = uuid4().hex
+    updated = datetime.now(timezone.utc)
+    vault.write_service_secret.side_effect = [
+        {"name": name, "version": version, "updated_at": updated, "value": value}
+        for version in (1, 2)
+    ]
+    vault.service_secret_names.return_value = [name]
+    vault.service_secret_metadata.return_value = {"name": name, "version": 2, "updated_at": updated, "value": value}
+    headers = {"X-CSRF-Token": CSRF}
+    path = PREFIX + "/secrets/kv"
+    with client:
+        created = client.post(path, headers=headers, json={"name": name, "value": value})
+        assert created.status_code == 201
+        replaced = client.patch(f"{path}/{name}", headers=headers, json={"value": value, "expected_version": 1})
+        assert replaced.status_code == 200
+        assert client.get(path).json() == {"items": [name]}
+        details = client.get(f"{path}/{name}")
+        assert details.status_code == 200
+        assert details.json() == replaced.json()
+        for response, version in ((created, 1), (replaced, 2)):
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json()["version"] == version
+            assert set(response.json()) == {"name", "version", "updated_at"}
+    first, second = [call.args for call in vault.write_service_secret.call_args_list]
+    assert first[0] == second[0] == name
+    assert first[1].get_secret_value() == second[1].get_secret_value() == value
+    assert (first[2], second[2]) == (0, 1)
+    assert value not in str(repo.audit.call_args_list)
+    assert [call.args[1:3] for call in repo.audit.call_args_list] == [
+        ("secrets.kv.create", "started"), ("secrets.kv.create", "success"),
+        ("secrets.kv.update", "started"), ("secrets.kv.update", "success"),
+    ]
+
+
+@pytest.mark.parametrize("role,header", [("operator", CSRF), ("auditor", CSRF), ("admin", "invalid")])
+def test_service_secret_writes_require_admin_and_csrf(role, header):
+    client, _, vault = make_client(role)
+    vault.service_secret_names.return_value = ["store-smtp"]
+    path = PREFIX + "/secrets/kv"
+    headers = {"X-CSRF-Token": header}
+    with client:
+        assert client.get(path).status_code == 200
+        assert client.post(path, headers=headers, json={"name": "store-smtp", "value": "synthetic"}).status_code == 403
+        assert client.patch(path + "/store-smtp", headers=headers, json={"value": "synthetic", "expected_version": 1}).status_code == 403
+    vault.write_service_secret.assert_not_called()
+
+
+def test_conflicting_service_secret_write_and_invalid_name_are_safe():
+    client, repo, vault = make_client()
+    value = uuid4().hex
+    vault.write_service_secret.side_effect = VaultVersionConflict(value)
+    path = PREFIX + "/secrets/kv"
+    headers = {"X-CSRF-Token": CSRF}
+    with client:
+        rejected = client.post(path, headers=headers, json={"name": "../other", "value": value})
+        assert rejected.status_code == 422 and value not in rejected.text
+        existing = client.post(path, headers=headers, json={"name": "store-smtp", "value": value})
+        assert existing.status_code == 409 and existing.json()["code"] == "service_secret_exists"
+        stale = client.patch(path + "/store-smtp", headers=headers, json={"value": value, "expected_version": 1})
+        assert stale.status_code == 409 and stale.json()["code"] == "service_secret_conflict"
+        assert value not in existing.text and value not in stale.text
+    assert vault.write_service_secret.call_count == 2
+    assert value not in str(repo.audit.call_args_list)
+
+
+def test_service_secret_reveal_requires_confirmation_and_audits_metadata():
+    client, repo, vault = make_client()
+    name = "1"
+    saved_value = uuid4().hex
+    panel_password = uuid4().hex
+    headers = {"X-CSRF-Token": CSRF}
+    path = PREFIX + f"/secrets/kv/{name}/reveal"
+    vault.read_service_secret.return_value = (2, SecretStr(saved_value))
+    with client:
+        repo.confirm_secret_access.side_effect = ControlError(400, "invalid_current_password", "Пароль от PassGuard не принят.")
+        denied = client.post(path, headers=headers, json={"password": panel_password})
+        assert denied.status_code == 400
+        assert panel_password not in denied.text and saved_value not in denied.text
+        vault.read_service_secret.assert_not_called()
+
+        repo.confirm_secret_access.side_effect = None
+        shown = client.post(path, headers=headers, json={"password": panel_password})
+        assert shown.status_code == 200
+        assert shown.headers["cache-control"] == "no-store"
+        assert shown.json() == {"version": 2, "value": saved_value}
+    assert repo.confirm_secret_access.call_args.args[1:] == (panel_password, name)
+    vault.read_service_secret.assert_called_once_with(name)
+    assert repo.audit.call_args.args[1:] == ("secrets.kv.reveal", "success", {"secret_id": name, "version": 2})
+
+
+@pytest.mark.parametrize("role,csrf", [("operator", CSRF), ("auditor", CSRF), ("admin", "invalid")])
+def test_service_secret_reveal_checks_role_and_csrf_before_confirmation(role, csrf):
+    client, repo, vault = make_client(role)
+    with client:
+        response = client.post(PREFIX + "/secrets/kv/1/reveal", headers={"X-CSRF-Token": csrf}, json={"password": "synthetic"})
+    assert response.status_code == 403
+    repo.confirm_secret_access.assert_not_called()
+    vault.read_service_secret.assert_not_called()

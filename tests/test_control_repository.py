@@ -31,6 +31,29 @@ def test_rate_limit_rejects_before_password_verification_and_commits_audit(monke
     assert audit_calls[0].args[1][3] == "auth.rate_limited"
 
 
+@pytest.mark.parametrize("failures,status", [(0, 400), (10, 429)])
+def test_secret_confirmation_limits_attempts_per_admin_and_records_denials(monkeypatch, failures, status):
+    user_id = uuid4()
+    user = {"id": user_id, "username": "unit_admin", "role": "admin"}
+    actor = Identity(user, "unit-csrf", "unit-digest")
+    connection = Mock()
+    connection.execute.return_value.fetchone.side_effect = [{"failures": failures}, {"password_hash": "unit-hash"}]
+    password_check = Mock(return_value=False)
+    monkeypatch.setattr("passguard.control.repository.verify_password", password_check)
+    repository = repository_with_connection(connection)
+
+    with pytest.raises(ControlError) as error:
+        repository.confirm_secret_access(actor, "synthetic-panel-password", "store-smtp")
+    assert error.value.status == status
+    assert password_check.call_count == (1 if failures == 0 else 0)
+    queries = connection.execute.call_args_list
+    assert any("pg_advisory_xact_lock" in call.args[0] and str(user_id) in call.args[1][0] for call in queries)
+    assert any("failures=failures+1" in call.args[0] for call in queries) is (failures == 0)
+    audit = next(call.args[1] for call in queries if "INSERT INTO control.audit" in call.args[0])
+    assert audit[3:5] == ("secrets.kv.reveal", "denied")
+    assert audit[5].obj == {"secret_id": "store-smtp", "code": error.value.code}
+
+
 def test_last_active_admin_cannot_be_deactivated():
     user_id = uuid4()
     target = {"id": user_id, "username": "unit_admin", "role": "admin", "active": True}

@@ -31,3 +31,8 @@
 @media (max-width: 600px) {
   .plan-content { padding: 16px 20px; }
 }
+
+.service-secrets-card { margin: 20px 0; }
+.service-secret-reveal-action { margin-top: 20px; }
+.service-secret-editor[hidden] { display: none; }
+.service-secret-value code { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dark); font-size: 13px; }
