@@ -3,6 +3,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 import pytest
 
 from passguard.control.app import create_app
@@ -223,3 +224,38 @@ def test_conflicting_service_secret_write_and_invalid_name_are_safe():
         assert value not in existing.text and value not in stale.text
     assert vault.write_service_secret.call_count == 2
     assert value not in str(repo.audit.call_args_list)
+
+
+def test_service_secret_reveal_requires_confirmation_and_audits_metadata():
+    client, repo, vault = make_client()
+    name = "1"
+    saved_value = uuid4().hex
+    panel_password = uuid4().hex
+    headers = {"X-CSRF-Token": CSRF}
+    path = PREFIX + f"/secrets/kv/{name}/reveal"
+    vault.read_service_secret.return_value = (2, SecretStr(saved_value))
+    with client:
+        repo.confirm_secret_access.side_effect = ControlError(400, "invalid_current_password", "Пароль от PassGuard не принят.")
+        denied = client.post(path, headers=headers, json={"password": panel_password})
+        assert denied.status_code == 400
+        assert panel_password not in denied.text and saved_value not in denied.text
+        vault.read_service_secret.assert_not_called()
+
+        repo.confirm_secret_access.side_effect = None
+        shown = client.post(path, headers=headers, json={"password": panel_password})
+        assert shown.status_code == 200
+        assert shown.headers["cache-control"] == "no-store"
+        assert shown.json() == {"version": 2, "value": saved_value}
+    assert repo.confirm_secret_access.call_args.args[1:] == (panel_password, name)
+    vault.read_service_secret.assert_called_once_with(name)
+    assert repo.audit.call_args.args[1:] == ("secrets.kv.reveal", "success", {"secret_id": name, "version": 2})
+
+
+@pytest.mark.parametrize("role,csrf", [("operator", CSRF), ("auditor", CSRF), ("admin", "invalid")])
+def test_service_secret_reveal_checks_role_and_csrf_before_confirmation(role, csrf):
+    client, repo, vault = make_client(role)
+    with client:
+        response = client.post(PREFIX + "/secrets/kv/1/reveal", headers={"X-CSRF-Token": csrf}, json={"password": "synthetic"})
+    assert response.status_code == 403
+    repo.confirm_secret_access.assert_not_called()
+    vault.read_service_secret.assert_not_called()

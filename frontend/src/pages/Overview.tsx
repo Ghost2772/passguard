@@ -49,7 +49,7 @@ export function OverviewPage() {
         <div className="overview-secondary"><section className="card policy-card"><div className="card-heading"><h2>Ваш уровень доступа</h2><ShieldEllipsis size={19} /></div><Badge tone="green">{roleNames[user!.role]}</Badge><div className="policy-lines"><Step>Просмотр метаданных секретов</Step><Step>Чтение отчётов проверок</Step>{user!.role !== 'auditor' && <Step>Запуск проверки исходников</Step>}{user!.role === 'admin' && <Step>Ротация и управление доступом</Step>}{user!.role === 'auditor' && <Step>Просмотр журнала действий</Step>}</div><div className="policy-note"><CheckCircle2 size={16} />Права проверяются на сервере</div></section>
         {user!.role !== 'operator' ? <RecentActivity /> : <section className="card activity-card"><Clock3 size={23} className="muted" /><h2>Проверяйте перед публикацией</h2><p className="muted">Запускайте проверку исходников перед передачей кода и после изменения конфигурации.</p><TextLink href="#/scans">Перейти к проверке</TextLink></section>}
         </div></div>
-      <div className="workspace-note"><ShieldCheck size={17} /><p>Панель показывает метаданные и результаты проверок. Значения секретов из хранилища в интерфейс не передаются.</p></div>
+      <div className="workspace-note"><ShieldCheck size={17} /><p>Просмотр значения секрета сервиса доступен администратору после подтверждения пароля.</p></div>
     </>}
   </>;
 }

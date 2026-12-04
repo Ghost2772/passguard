@@ -4,7 +4,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from passguard.vault_client import VaultClient, VaultDenied, VaultUnavailable, VaultVersionConflict
+from passguard.vault_client import VaultClient, VaultDenied, VaultSecretNotFound, VaultUnavailable, VaultVersionConflict
 
 
 def client(settings, handler):
@@ -63,6 +63,30 @@ def test_empty_service_secret_list_and_cas_conflict_are_distinguished(settings):
         assert vault.service_secret_names() == []
         with pytest.raises(VaultVersionConflict):
             vault.write_service_secret("store-smtp", SecretStr("synthetic"), 0)
+    finally:
+        vault.close()
+
+
+def test_read_service_secret_fetches_the_latest_value_and_handles_deleted_version(settings):
+    results = iter([
+        httpx.Response(200, json={"data": {"data": {"value": "synthetic-stored-value"}, "metadata": {"version": 2}}}),
+        httpx.Response(404, json={"data": {"data": None, "metadata": {"version": 2, "destroyed": True}}}),
+    ])
+
+    def handler(request):
+        if request.url.path.endswith("/login"):
+            return login_response()
+        assert str(request.url.path) == "/v1/passguard-kv/data/1"
+        assert request.method == "GET" and not request.url.query
+        return next(results)
+
+    vault = client(settings, handler)
+    try:
+        version, value = vault.read_service_secret("1")
+        assert version == 2 and value.get_secret_value() == "synthetic-stored-value"
+        assert "synthetic-stored-value" not in repr(value)
+        with pytest.raises(VaultSecretNotFound):
+            vault.read_service_secret("1")
     finally:
         vault.close()
 

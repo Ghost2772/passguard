@@ -22,7 +22,8 @@ from passguard.vault_client import (
 from passguard.control.models import AuthView, ChangePasswordRequest, CreateUserRequest, LoginRequest, RotationRequest, UpdateUserRequest, UserListView, UserView
 from passguard.control.models import ScanListView, ScanReportView
 from passguard.control.models import (
-    CreateServiceSecretRequest, ServiceSecretListView, ServiceSecretName, ServiceSecretView, UpdateServiceSecretRequest,
+    CreateServiceSecretRequest, RevealedServiceSecretView, RevealServiceSecretRequest,
+    ServiceSecretListView, ServiceSecretName, ServiceSecretView, UpdateServiceSecretRequest,
 )
 from passguard.control.planner import OllamaPlanner, ReplacementPlan
 from passguard.control.repository import ControlError, ControlRepository, Identity
@@ -209,6 +210,28 @@ def create_app(repository=None, vault=None, security: SecuritySettings | None = 
             return provider(request).service_secret_metadata(name)
         except VaultSecretNotFound:
             raise ControlError(404, "service_secret_not_found", "Запись не найдена.") from None
+
+    @app.post(prefix + "/secrets/kv/{name}/reveal", response_model=RevealedServiceSecretView,
+              summary="Показать текущее значение секрета сервиса")
+    def reveal_service_secret(name: ServiceSecretName, body: RevealServiceSecretRequest, request: Request,
+                              identity: Annotated[Identity, Depends(admins)]):
+        repo = request.app.state.repository
+        repo.confirm_secret_access(identity, body.password.get_secret_value(), name)
+        action = "secrets.kv.reveal"
+        details = {"secret_id": name}
+        try:
+            version, value = provider(request).read_service_secret(name)
+        except VaultSecretNotFound:
+            repo.audit(identity.user, action, "failed", details)
+            raise ControlError(404, "service_secret_not_found", "У записи нет доступного значения.") from None
+        except VaultDenied:
+            repo.audit(identity.user, action, "denied", details)
+            raise ControlError(503, "service_secret_read_unavailable", "Для просмотра обновите политику Vault через scripts.setup_service_secrets.") from None
+        except VaultError:
+            repo.audit(identity.user, action, "failed", details)
+            raise
+        repo.audit(identity.user, action, "success", {**details, "version": version})
+        return RevealedServiceSecretView(version=version, value=value)
 
     def save_service_secret(request: Request, identity: Identity, name: str, value: SecretStr, expected_version: int):
         repo = request.app.state.repository

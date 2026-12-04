@@ -1,10 +1,10 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { KeyRound, Plus } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Plus } from 'lucide-react';
 import { ApiError, errorMessage } from '../api';
 import { useAuth } from '../auth';
 import { Alert, Button, dateTime, Empty, ErrorState, Loading, Modal, useResource } from '../components';
-import type { ServiceSecret, ServiceSecretList } from '../types';
+import type { RevealedServiceSecret, ServiceSecret, ServiceSecretList } from '../types';
 
 export function ServiceSecrets({ data, error, loading, reload }: {
   data: ServiceSecretList | null; error: unknown; loading: boolean; reload: () => void;
@@ -47,6 +47,7 @@ function ServiceSecretDialog({ name, editable, onClose, onSaved }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [stale, setStale] = useState(false);
+  const [revealing, setRevealing] = useState(false);
   const valueInput = useRef<HTMLInputElement>(null);
   const inFlight = useRef(false);
   const creating = name === null;
@@ -78,14 +79,18 @@ function ServiceSecretDialog({ name, editable, onClose, onSaved }: {
     }
   }
 
-  return <Modal title={creating ? 'Добавить секрет' : editable ? 'Обновить секрет' : 'Сведения о секрете'} onClose={onClose} busy={busy}>
+  return <Modal title={creating ? 'Добавить секрет' : editable && !revealing ? 'Обновить секрет' : 'Сведения о секрете'} onClose={onClose} busy={busy}>
     {!creating && (metadata.loading ? <Loading /> : metadata.error ? <ErrorState error={metadata.error} retry={metadata.reload} /> : metadata.data &&
       <dl className="details-list">
         <div><dt>Путь в Vault</dt><dd className="break-all"><code>passguard-kv/{name}</code></dd></div>
         <div><dt>Версия</dt><dd>{metadata.data.version}</dd></div>
         <div><dt>Обновлён</dt><dd>{dateTime(metadata.data.updated_at)}</dd></div>
       </dl>)}
-    {editable && (creating || (metadata.data && !metadata.loading && !metadata.error)) && <form className="form-stack" onSubmit={save}>
+    {editable && name && revealing && <SecretReveal name={name} onClose={() => setRevealing(false)} />}
+    {editable && name && !revealing && metadata.data && !metadata.loading && !metadata.error && <div className="service-secret-reveal-action">
+      <Button type="button" variant="secondary" onClick={() => setRevealing(true)} disabled={busy}><Eye size={16} />Показать значение</Button>
+    </div>}
+    {editable && (creating || (metadata.data && !metadata.loading && !metadata.error)) && <form className="form-stack service-secret-editor" hidden={revealing} onSubmit={save}>
       {error && <Alert>{error}</Alert>}
       {creating && <label>Имя секрета
         <input name="name" placeholder="santehnika7b-smtp" autoComplete="off" autoCapitalize="none" spellCheck={false}
@@ -102,4 +107,57 @@ function ServiceSecretDialog({ name, editable, onClose, onSaved }: {
       </div>
     </form>}
   </Modal>;
+}
+
+function SecretReveal({ name, onClose }: { name: string; onClose: () => void }) {
+  const { api } = useAuth();
+  const [secret, setSecret] = useState<RevealedServiceSecret | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  async function reveal(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending.current || !input.current) return;
+    const password = input.current.value;
+    input.current.value = '';
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api.request<RevealedServiceSecret>(`/secrets/kv/${encodeURIComponent(name)}/reveal`, {
+        method: 'POST', body: { password }, signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setSecret(result);
+    } catch (error) {
+      if (!controller.signal.aborted) setError(errorMessage(error));
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  if (secret) return <div className="form-stack">
+    <div className="operation-reference service-secret-value">
+      <span>Сохранённое значение · версия {secret.version}</span>
+      <code>{secret.value}</code>
+    </div>
+    <div className="modal-footer">
+      <Button autoFocus variant="secondary" onClick={onClose}><EyeOff size={16} />Скрыть значение</Button>
+    </div>
+  </div>;
+
+  return <form className="form-stack" onSubmit={reveal}>
+    {error && <Alert>{error}</Alert>}
+    <label>Пароль от PassGuard
+      <input ref={input} type="password" autoComplete="current-password" maxLength={128} required disabled={busy} autoFocus />
+    </label>
+    <div className="modal-footer">
+      <Button type="button" variant="ghost" onClick={onClose}>Отмена</Button>
+      <Button type="submit" busy={busy}>Показать</Button>
+    </div>
+  </form>;
 }

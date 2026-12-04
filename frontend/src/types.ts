@@ -4,6 +4,7 @@ export interface Session { user: User; csrf_token: string }
 export interface Secret { id: string; type: string; username: string; rotation_period_seconds: number }
 export interface ServiceSecret { name: string; version: number; updated_at: string }
 export interface ServiceSecretList { items: string[] }
+export interface RevealedServiceSecret { version: number; value: string }
 export type RotationReason = 'manual_test' | 'scheduled' | 'suspected_exposure';
 export interface Operation {
   id: string; actor_id: string; secret_id: string; reason: RotationReason;

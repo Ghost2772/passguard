@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_serializer, field_validator, model_validator
 
 from passguard.scanner.models import MAX_FINDINGS, ScanResult
 from passguard.vault_client import SERVICE_SECRET_NAME_PATTERN
@@ -130,6 +130,19 @@ class CreateServiceSecretRequest(ServiceSecretValue):
 
 class UpdateServiceSecretRequest(ServiceSecretValue):
     expected_version: int = Field(strict=True, ge=1)
+
+
+class RevealServiceSecretRequest(StrictModel):
+    password: SecretStr = Field(min_length=1, max_length=128)
+
+
+class RevealedServiceSecretView(BaseModel):
+    version: int = Field(ge=1)
+    value: SecretStr
+
+    @field_serializer("value", when_used="json")
+    def reveal_value(self, value: SecretStr) -> str:
+        return value.get_secret_value()
 
 
 class ServiceSecretView(BaseModel):

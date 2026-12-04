@@ -39,7 +39,7 @@ def login(client: httpx.Client, username: str, password: str):
     return result, {"X-CSRF-Token": result["csrf_token"]}
 
 
-def verify_service_secrets(admin, headers, auditor, control_identity):
+def verify_service_secrets(admin, headers, auditor, auditor_headers, admin_password):
     name = "verify-" + uuid4().hex
     first_value, new_value = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     catalog = PREFIX + "/secrets/kv"
@@ -57,15 +57,17 @@ def verify_service_secrets(admin, headers, auditor, control_identity):
     require(created["version"] == 1 and updated["version"] == 2, "Некорректные версии KV v2")
     require(all(set(data) == {"name", "version", "updated_at"} for data in (created, updated)), "Ответ содержит лишние поля")
 
-    vault_path = f"{SERVICE_SECRETS_MOUNT}/data/{name}"
-    try:
-        control_identity.request("GET", vault_path)
-    except VaultDenied:
-        pass
-    else:
-        raise RuntimeError("Управляющий API ошибочно может читать значение секрета сервиса")
+    reveal = record + "/reveal"
+    expect(admin.post(reveal, json={"password": admin_password}), 403, "просмотр требует CSRF")
+    expect(auditor.post(reveal, headers=auditor_headers, json={"password": admin_password}), 403, "просмотр разрешён администратору")
+    expect(admin.post(reveal, headers=headers, json={"password": secrets.token_urlsafe(24)}), 400, "отказ неверному паролю подтверждения")
+    response = admin.post(reveal, headers=headers, json={"password": admin_password})
+    revealed = expect(response, 200, "просмотр после подтверждения пароля")
+    require(revealed == {"version": 2, "value": new_value}, "Панель получила неверное значение секрета")
+    require(response.headers.get("cache-control") == "no-store", "Ответ просмотра разрешает кеширование")
 
     # These temporary grants and cleanup run only on the disposable CI installation.
+    vault_path = f"{SERVICE_SECRETS_MOUNT}/data/{name}"
     with vault_http() as vault, temporary_root(vault, load_recovery()) as root:
         policy_path = f"sys/policies/acl/{name}-reader"
         api(vault, "PUT", policy_path, token=root, payload={"policy": f'path "{vault_path}" {{ capabilities = ["read"] }}'})
@@ -140,7 +142,7 @@ def verify(check_last_admin=False):
             checks["role_permissions_enforced"] = True
 
             if check_last_admin:
-                passwords.extend(verify_service_secrets(admin, admin_headers, auditor, control_identity))
+                passwords.extend(verify_service_secrets(admin, admin_headers, auditor, auditor_headers, initial["password"]))
                 checks["service_secrets_are_versioned_and_scoped"] = True
 
             catalog = expect(admin.get(PREFIX + "/secrets"), 200, "метаданные секрета")
@@ -209,6 +211,8 @@ def verify(check_last_admin=False):
             require(all(value not in serialized for value in passwords), "Журнал содержит пароль")
             require(any(e["action"] == "secrets.rotate" and e["outcome"] == "success" for e in events["items"]), "Нет аудита ротации")
             require(any(e["outcome"] == "denied" for e in events["items"]), "Нет аудита отказов")
+            if check_last_admin:
+                require(any(e["action"] == "secrets.kv.reveal" and e["outcome"] == "success" for e in events["items"]), "Нет аудита просмотра значения")
             credentials = control_identity.database_credentials("control-db")
             with connect(control_settings, credentials, readonly=False) as connection:
                 try:

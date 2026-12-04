@@ -160,11 +160,12 @@ class VaultClient:
     @staticmethod
     def _check_service_secret_error(response: httpx.Response) -> None:
         try:
-            errors = response.json()["errors"]
-        except (ValueError, KeyError, TypeError):
+            payload = response.json()
+            errors = payload.get("errors")
+        except (ValueError, AttributeError):
             return
-        if response.status_code == 404 and errors == []:
-            raise VaultSecretNotFound("Vault secret metadata was not found")
+        if response.status_code == 404 and (errors == [] or isinstance(payload.get("data"), dict)):
+            raise VaultSecretNotFound("Vault secret was not found")
         if response.status_code == 400 and isinstance(errors, list) and (
             "check-and-set parameter did not match the current version" in errors
         ):
@@ -203,6 +204,17 @@ class VaultClient:
     def service_secret_metadata(self, name: str) -> dict[str, Any]:
         result = self.request("GET", self._service_secret_path("metadata", name))
         return self._service_secret_metadata(name, result, "current_version", "updated_time")
+
+    def read_service_secret(self, name: str) -> tuple[int, SecretStr]:
+        result = self.request("GET", self._service_secret_path("data", name))
+        try:
+            version = result["data"]["metadata"]["version"]
+            value = result["data"]["data"]["value"]
+            if type(version) is not int or version < 1 or not isinstance(value, str) or not value:
+                raise ValueError("Invalid secret version or value")
+            return version, SecretStr(value)
+        except (KeyError, TypeError, ValueError):
+            raise VaultUnavailable("Vault secret response is invalid") from None
 
     def write_service_secret(self, name: str, value: SecretStr, expected_version: int) -> dict[str, Any]:
         result = self.request("POST", self._service_secret_path("data", name), payload={

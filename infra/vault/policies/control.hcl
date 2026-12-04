@@ -19,5 +19,5 @@ path "passguard-kv/metadata/+" {
 }
 
 path "passguard-kv/data/+" {
-  capabilities = ["create", "update"]
+  capabilities = ["create", "read", "update"]
 }

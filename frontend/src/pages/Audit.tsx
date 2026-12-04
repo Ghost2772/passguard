@@ -12,9 +12,10 @@ const actionNames: Record<string, string> = {
   'csrf.denied': 'Отклонение запроса', 'secrets.rotate': 'Замена пароля базы', 'checks.demo': 'Проверка приложения', 'scans.create': 'Проверка исходников',
   'scans.plan': 'План замены по находкам',
   'secrets.kv.create': 'Добавление секрета сервиса', 'secrets.kv.update': 'Обновление секрета сервиса',
+  'secrets.kv.reveal': 'Просмотр значения секрета',
 };
 const outcomeNames: Record<string, string> = { success: 'Успешно', denied: 'Отказано', started: 'Начато', failed: 'Ошибка', unknown: 'Не подтверждено' };
-const detailNames: Record<string, string> = { operation_id: 'Операция', secret_id: 'Секрет', scan_id: 'Проверка', user_id: 'Пользователь', reason: 'Причина', role: 'Роль', active: 'Доступ включён', route: 'Запрошенная операция', code: 'Код результата', files_scanned: 'Проверено файлов', findings_count: 'Находок', skipped_count: 'Пропущено файлов', expected_version: 'Ожидаемая версия', version: 'Новая версия' };
+const detailNames: Record<string, string> = { operation_id: 'Операция', secret_id: 'Секрет', scan_id: 'Проверка', user_id: 'Пользователь', reason: 'Причина', role: 'Роль', active: 'Доступ включён', route: 'Запрошенная операция', code: 'Код результата', files_scanned: 'Проверено файлов', findings_count: 'Находок', skipped_count: 'Пропущено файлов', expected_version: 'Ожидаемая версия', version: 'Версия' };
 export function actionName(action: string) { return actionNames[action] || action; }
 function detailValue(key: string, value: unknown) {
   if (value === null) return '—';
