@@ -9,3 +9,15 @@ path "database/static-roles/demo-db" {
 path "database/rotate-role/demo-db" {
   capabilities = ["update"]
 }
+
+path "passguard-kv/metadata/" {
+  capabilities = ["list"]
+}
+
+path "passguard-kv/metadata/+" {
+  capabilities = ["read"]
+}
+
+path "passguard-kv/data/+" {
+  capabilities = ["create", "update"]
+}

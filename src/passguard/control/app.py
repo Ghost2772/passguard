@@ -11,13 +11,19 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import httpx
+from pydantic import SecretStr
 from starlette.concurrency import run_in_threadpool
 
 from passguard.config import Settings
 from passguard.database import DatabaseUnavailable
-from passguard.vault_client import VaultClient, VaultDenied, VaultError, VaultUnavailable
+from passguard.vault_client import (
+    VaultClient, VaultDenied, VaultError, VaultSecretNotFound, VaultUnavailable, VaultVersionConflict,
+)
 from passguard.control.models import AuthView, ChangePasswordRequest, CreateUserRequest, LoginRequest, RotationRequest, UpdateUserRequest, UserListView, UserView
 from passguard.control.models import ScanListView, ScanReportView
+from passguard.control.models import (
+    CreateServiceSecretRequest, ServiceSecretListView, ServiceSecretName, ServiceSecretView, UpdateServiceSecretRequest,
+)
 from passguard.control.planner import OllamaPlanner, ReplacementPlan
 from passguard.control.repository import ControlError, ControlRepository, Identity
 from passguard.control.panel import mount_panel
@@ -189,6 +195,50 @@ def create_app(repository=None, vault=None, security: SecuritySettings | None = 
     @app.get(prefix + "/secrets", summary="Метаданные учебного секрета")
     def secrets(request: Request, _: Annotated[Identity, Depends(any_user)]):
         return {"items": [provider(request).database_role("demo-db")]}
+
+    @app.get(prefix + "/secrets/kv", response_model=ServiceSecretListView, summary="Имена секретов сервисов")
+    def service_secrets(request: Request, _: Annotated[Identity, Depends(any_user)]):
+        try:
+            return {"items": provider(request).service_secret_names()}
+        except VaultDenied:
+            raise ControlError(503, "service_secrets_unavailable", "Проверьте настройку хранилища секретов сервисов в Vault.") from None
+
+    @app.get(prefix + "/secrets/kv/{name}", response_model=ServiceSecretView, summary="Сведения о секрете сервиса")
+    def service_secret(name: ServiceSecretName, request: Request, _: Annotated[Identity, Depends(any_user)]):
+        try:
+            return provider(request).service_secret_metadata(name)
+        except VaultSecretNotFound:
+            raise ControlError(404, "service_secret_not_found", "Запись не найдена.") from None
+
+    def save_service_secret(request: Request, identity: Identity, name: str, value: SecretStr, expected_version: int):
+        repo = request.app.state.repository
+        action = "secrets.kv.update" if expected_version else "secrets.kv.create"
+        details = {"secret_id": name, "expected_version": expected_version}
+        repo.audit(identity.user, action, "started", details)
+        try:
+            metadata = provider(request).write_service_secret(name, value, expected_version)
+        except VaultVersionConflict:
+            repo.audit(identity.user, action, "failed", details)
+            if expected_version == 0:
+                raise ControlError(409, "service_secret_exists", "Секрет с таким именем уже есть.") from None
+            raise ControlError(409, "service_secret_conflict", "Версия записи изменилась. Откройте запись заново.") from None
+        except VaultDenied:
+            repo.audit(identity.user, action, "denied", details)
+            raise ControlError(503, "service_secrets_unavailable", "Проверьте настройку хранилища секретов сервисов в Vault.") from None
+        except VaultError:
+            repo.audit(identity.user, action, "unknown", details)
+            raise ControlError(503, "service_secret_write_unknown", "Запись не подтверждена. Проверьте текущую версию секрета.") from None
+        repo.audit(identity.user, action, "success", {**details, "version": metadata["version"]})
+        return metadata
+
+    @app.post(prefix + "/secrets/kv", status_code=201, response_model=ServiceSecretView, summary="Добавить секрет сервиса")
+    def create_service_secret(body: CreateServiceSecretRequest, request: Request, identity: Annotated[Identity, Depends(admins)]):
+        return save_service_secret(request, identity, body.name, body.value, 0)
+
+    @app.patch(prefix + "/secrets/kv/{name}", response_model=ServiceSecretView, summary="Обновить значение секрета сервиса")
+    def update_service_secret(name: ServiceSecretName, body: UpdateServiceSecretRequest, request: Request,
+                              identity: Annotated[Identity, Depends(admins)]):
+        return save_service_secret(request, identity, name, body.value, body.expected_version)
 
     @app.post(prefix + "/checks/demo", summary="Проверить демонстрационное приложение")
     def check_demo(request: Request, identity: Annotated[Identity, Depends(operators)]):

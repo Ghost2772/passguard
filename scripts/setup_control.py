@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from scripts.bootstrap import create_identity
 from scripts.common import api, load_recovery, state_dir, unseal, vault_http, wait_for_vault, write_private
 from scripts.maintenance import temporary_root
+from scripts.setup_service_secrets import configure_service_secrets
 from passguard.config import Settings
 from passguard.database import connect
 from passguard.vault_client import DatabaseCredentials
@@ -91,8 +92,7 @@ def setup_control():
                 "db_name": "control", "username": "control_api", "rotation_period": "24h",
                 "rotation_statements": ["ALTER ROLE \"{{name}}\" WITH PASSWORD '{{password}}';"],
             })
-            policy = (Path(__file__).resolve().parents[1] / "infra/vault/policies/control.hcl").read_text()
-            api(client, "PUT", "sys/policies/acl/control", token=token, payload={"policy": policy})
+            configure_service_secrets(client, token)
             create_identity(client, token, "control")
         write_private(marker, json.dumps({"schema_version": 2, "completed_at": datetime.now(timezone.utc).isoformat()}))
     print("Управляющий API настроен; временный root-токен отозван.")

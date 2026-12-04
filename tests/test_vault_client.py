@@ -1,7 +1,10 @@
+import json
+
 import httpx
 import pytest
+from pydantic import SecretStr
 
-from passguard.vault_client import VaultClient, VaultDenied, VaultUnavailable
+from passguard.vault_client import VaultClient, VaultDenied, VaultUnavailable, VaultVersionConflict
 
 
 def client(settings, handler):
@@ -15,6 +18,53 @@ def client(settings, handler):
 
 def login_response(token="unit-token"):
     return httpx.Response(200, json={"auth": {"client_token": token, "lease_duration": 300}})
+
+
+def test_service_secret_requests_use_distinct_metadata_and_cas_write_paths(settings):
+    timestamp = "2026-12-04T10:00:00.123456789Z"
+    value = SecretStr(" synthetic \n")
+    requests = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/login"):
+            return login_response()
+        requests.append((request.method, path))
+        if request.method == "LIST":
+            return httpx.Response(200, json={"data": {"keys": ["folders/", "store-smtp"]}})
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": {"current_version": 1, "updated_time": timestamp}})
+        assert json.loads(request.content) == {"data": {"value": value.get_secret_value()}, "options": {"cas": 1}}
+        return httpx.Response(200, json={"data": {"version": 2, "created_time": timestamp}})
+
+    vault = client(settings, handler)
+    try:
+        assert vault.service_secret_names() == ["store-smtp"]
+        assert vault.service_secret_metadata("store-smtp")["version"] == 1
+        assert vault.write_service_secret("store-smtp", value, 1)["version"] == 2
+        assert requests == [
+            ("LIST", "/v1/passguard-kv/metadata/"), ("GET", "/v1/passguard-kv/metadata/store-smtp"),
+            ("POST", "/v1/passguard-kv/data/store-smtp"),
+        ]
+    finally:
+        vault.close()
+
+
+def test_empty_service_secret_list_and_cas_conflict_are_distinguished(settings):
+    def handler(request):
+        if request.url.path.endswith("/login"):
+            return login_response()
+        if request.method == "LIST":
+            return httpx.Response(404, json={"errors": []})
+        return httpx.Response(400, json={"errors": ["check-and-set parameter did not match the current version"]})
+
+    vault = client(settings, handler)
+    try:
+        assert vault.service_secret_names() == []
+        with pytest.raises(VaultVersionConflict):
+            vault.write_service_secret("store-smtp", SecretStr("synthetic"), 0)
+    finally:
+        vault.close()
 
 
 def test_authentication_is_cached_and_credential_repr_is_safe(settings):

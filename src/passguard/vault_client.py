@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 import re
 import ssl
@@ -10,6 +11,10 @@ import httpx
 from pydantic import SecretStr
 
 
+SERVICE_SECRETS_MOUNT = "passguard-kv"
+SERVICE_SECRET_NAME_PATTERN = r"[a-z0-9][a-z0-9_-]{0,63}"
+
+
 class VaultError(Exception):
     """Errors deliberately omit Vault response bodies and credentials."""
 
@@ -19,6 +24,14 @@ class VaultDenied(VaultError):
 
 
 class VaultUnavailable(VaultError):
+    pass
+
+
+class VaultSecretNotFound(VaultError):
+    pass
+
+
+class VaultVersionConflict(VaultError):
     pass
 
 
@@ -79,7 +92,7 @@ class VaultClient:
         except (KeyError, TypeError, ValueError):
             raise VaultUnavailable("Vault authentication response is invalid") from None
 
-    def request(self, method: str, path: str) -> dict[str, Any]:
+    def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             for attempt in range(2):
                 if time.monotonic() >= self._expires_at:
@@ -89,6 +102,7 @@ class VaultClient:
                         method,
                         f"/v1/{path}",
                         headers={"X-Vault-Token": self._token.get_secret_value()},
+                        json=payload,
                     )
                 except httpx.HTTPError:
                     raise VaultUnavailable("Vault is unavailable") from None
@@ -98,14 +112,16 @@ class VaultClient:
                         continue
                     raise VaultDenied("Vault policy denied the operation")
                 if response.status_code not in (200, 204):
+                    if path.startswith(SERVICE_SECRETS_MOUNT + "/"):
+                        self._check_service_secret_error(response)
                     raise VaultUnavailable("Vault operation failed")
                 if response.status_code == 204:
                     return {}
                 try:
-                    payload = response.json()
-                    if not isinstance(payload, dict):
+                    result = response.json()
+                    if not isinstance(result, dict):
                         raise ValueError("Invalid response")
-                    return payload
+                    return result
                 except ValueError:
                     raise VaultUnavailable("Vault response is invalid") from None
         raise VaultUnavailable("Vault operation failed")
@@ -140,6 +156,59 @@ class VaultClient:
         # Explicit allowlist; no credentials or raw connection configuration.
         return {"id": role, "type": "database-password", "username": data.get("username"),
                 "rotation_period_seconds": data.get("rotation_period")}
+
+    @staticmethod
+    def _check_service_secret_error(response: httpx.Response) -> None:
+        try:
+            errors = response.json()["errors"]
+        except (ValueError, KeyError, TypeError):
+            return
+        if response.status_code == 404 and errors == []:
+            raise VaultSecretNotFound("Vault secret metadata was not found")
+        if response.status_code == 400 and isinstance(errors, list) and (
+            "check-and-set parameter did not match the current version" in errors
+        ):
+            raise VaultVersionConflict("Vault secret version has changed")
+
+    @staticmethod
+    def _service_secret_path(section: str, name: str) -> str:
+        if not re.fullmatch(SERVICE_SECRET_NAME_PATTERN, name):
+            raise ValueError("Invalid Vault secret name")
+        return f"{SERVICE_SECRETS_MOUNT}/{section}/{name}"
+
+    def service_secret_names(self) -> list[str]:
+        try:
+            result = self.request("LIST", f"{SERVICE_SECRETS_MOUNT}/metadata/")
+        except VaultSecretNotFound:
+            return []
+        try:
+            keys = result["data"]["keys"]
+            if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+                raise ValueError("Invalid secret names")
+            return sorted(key for key in keys if re.fullmatch(SERVICE_SECRET_NAME_PATTERN, key))
+        except (KeyError, TypeError, ValueError):
+            raise VaultUnavailable("Vault secret names response is invalid") from None
+
+    @staticmethod
+    def _service_secret_metadata(name: str, result: dict, version_key: str, time_key: str) -> dict[str, Any]:
+        try:
+            version = result["data"][version_key]
+            updated_at = datetime.fromisoformat(result["data"][time_key])
+            if type(version) is not int or version < 1 or updated_at.tzinfo is None:
+                raise ValueError("Invalid secret metadata")
+            return {"name": name, "version": version, "updated_at": updated_at}
+        except (KeyError, TypeError, ValueError):
+            raise VaultUnavailable("Vault secret metadata response is invalid") from None
+
+    def service_secret_metadata(self, name: str) -> dict[str, Any]:
+        result = self.request("GET", self._service_secret_path("metadata", name))
+        return self._service_secret_metadata(name, result, "current_version", "updated_time")
+
+    def write_service_secret(self, name: str, value: SecretStr, expected_version: int) -> dict[str, Any]:
+        result = self.request("POST", self._service_secret_path("data", name), payload={
+            "data": {"value": value.get_secret_value()}, "options": {"cas": expected_version},
+        })
+        return self._service_secret_metadata(name, result, "version", "created_time")
 
     def close(self) -> None:
         self._http.close()

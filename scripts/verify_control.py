@@ -15,11 +15,12 @@ import httpx
 import psycopg
 from pydantic import SecretStr
 
-from scripts.common import state_dir
+from scripts.common import api, load_recovery, state_dir, vault_http
+from scripts.maintenance import temporary_root
 from scripts.verify_rotation import require
 from passguard.config import Settings
 from passguard.database import connect, is_authentication_error
-from passguard.vault_client import DatabaseCredentials, VaultClient, VaultDenied, VaultError
+from passguard.vault_client import DatabaseCredentials, SERVICE_SECRETS_MOUNT, VaultClient, VaultDenied, VaultError
 from passguard.control.security import COOKIE_NAME, COOKIE_PATH, token_digest
 
 
@@ -36,6 +37,53 @@ def login(client: httpx.Client, username: str, password: str):
     result = expect(response, 200, "вход пользователя")
     require("HttpOnly" in response.headers.get("set-cookie", ""), "Сессионная cookie не имеет HttpOnly")
     return result, {"X-CSRF-Token": result["csrf_token"]}
+
+
+def verify_service_secrets(admin, headers, auditor, control_identity):
+    name = "verify-" + uuid4().hex
+    first_value, new_value = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    catalog = PREFIX + "/secrets/kv"
+    record = f"{catalog}/{name}"
+    payload = {"name": name, "value": first_value}
+    created = expect(admin.post(catalog, headers=headers, json=payload), 201, "создание секрета сервиса")
+    expect(admin.post(catalog, headers=headers, json=payload), 409, "отказ повторному созданию секрета")
+    replacement = {"value": new_value, "expected_version": 1}
+    updated = expect(admin.patch(record, headers=headers, json=replacement), 200, "запись новой версии секрета")
+    expect(admin.patch(record, headers=headers, json=replacement), 409, "отказ устаревшей версии секрета")
+    names = expect(auditor.get(catalog), 200, "аудитор видит список секретов сервисов")
+    details = expect(auditor.get(record), 200, "аудитор видит сведения о секрете")
+    require(name in names["items"] and details["name"] == name and details["version"] == 2,
+            "Некорректные сведения о секрете сервиса")
+    require(created["version"] == 1 and updated["version"] == 2, "Некорректные версии KV v2")
+    require(all(set(data) == {"name", "version", "updated_at"} for data in (created, updated)), "Ответ содержит лишние поля")
+
+    vault_path = f"{SERVICE_SECRETS_MOUNT}/data/{name}"
+    try:
+        control_identity.request("GET", vault_path)
+    except VaultDenied:
+        pass
+    else:
+        raise RuntimeError("Управляющий API ошибочно может читать значение секрета сервиса")
+
+    # These temporary grants and cleanup run only on the disposable CI installation.
+    with vault_http() as vault, temporary_root(vault, load_recovery()) as root:
+        policy_path = f"sys/policies/acl/{name}-reader"
+        api(vault, "PUT", policy_path, token=root, payload={"policy": f'path "{vault_path}" {{ capabilities = ["read"] }}'})
+        try:
+            access = api(vault, "POST", "auth/token/create", token=root, payload={
+                "policies": [name + "-reader"], "ttl": "1m", "no_default_policy": True,
+            })["auth"]["client_token"]
+            try:
+                actual = api(vault, "GET", vault_path, token=access)["data"]["data"]["value"]
+                require(actual == new_value, "Потребитель не получил актуальное значение из Vault")
+                denied = vault.get(f"/v1/{SERVICE_SECRETS_MOUNT}/data/other-service", headers={"X-Vault-Token": access})
+                require(denied.status_code == 403, "Потребителю ошибочно доступен чужой путь")
+            finally:
+                api(vault, "POST", "auth/token/revoke", token=root, payload={"token": access})
+        finally:
+            api(vault, "DELETE", policy_path, token=root)
+            api(vault, "DELETE", f"{SERVICE_SECRETS_MOUNT}/metadata/{name}", token=root)
+    return first_value, new_value
 
 
 def verify(check_last_admin=False):
@@ -90,6 +138,10 @@ def verify(check_last_admin=False):
                 expect(client.post(PREFIX + "/secrets/demo-db/rotate", headers=headers,
                                    json={"idempotency_key": str(uuid4())}), 403, "ротация разрешена только администратору")
             checks["role_permissions_enforced"] = True
+
+            if check_last_admin:
+                passwords.extend(verify_service_secrets(admin, admin_headers, auditor, control_identity))
+                checks["service_secrets_are_versioned_and_scoped"] = True
 
             catalog = expect(admin.get(PREFIX + "/secrets"), 200, "метаданные секрета")
             require("password" not in catalog["items"][0], "Метаданные содержат значение пароля")

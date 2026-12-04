@@ -8,7 +8,7 @@ import pytest
 from passguard.control.app import create_app
 from passguard.control.repository import ControlError, Identity, LoginResult
 from passguard.control.security import COOKIE_NAME, COOKIE_PATH, SecuritySettings
-from passguard.vault_client import VaultUnavailable
+from passguard.vault_client import VaultUnavailable, VaultVersionConflict
 
 
 PREFIX = COOKIE_PATH
@@ -155,3 +155,71 @@ def test_password_change_and_logout_clear_the_scoped_cookie():
         assert response.status_code == 204
         assert "Max-Age=0" in response.headers["set-cookie"]
         repo.change_password.assert_called_once()
+
+
+def test_service_secret_writes_return_and_audit_only_metadata():
+    client, repo, vault = make_client()
+    name = "store-smtp"
+    value = uuid4().hex
+    updated = datetime.now(timezone.utc)
+    vault.write_service_secret.side_effect = [
+        {"name": name, "version": version, "updated_at": updated, "value": value}
+        for version in (1, 2)
+    ]
+    vault.service_secret_names.return_value = [name]
+    vault.service_secret_metadata.return_value = {"name": name, "version": 2, "updated_at": updated, "value": value}
+    headers = {"X-CSRF-Token": CSRF}
+    path = PREFIX + "/secrets/kv"
+    with client:
+        created = client.post(path, headers=headers, json={"name": name, "value": value})
+        assert created.status_code == 201
+        replaced = client.patch(f"{path}/{name}", headers=headers, json={"value": value, "expected_version": 1})
+        assert replaced.status_code == 200
+        assert client.get(path).json() == {"items": [name]}
+        details = client.get(f"{path}/{name}")
+        assert details.status_code == 200
+        assert details.json() == replaced.json()
+        for response, version in ((created, 1), (replaced, 2)):
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json()["version"] == version
+            assert set(response.json()) == {"name", "version", "updated_at"}
+    first, second = [call.args for call in vault.write_service_secret.call_args_list]
+    assert first[0] == second[0] == name
+    assert first[1].get_secret_value() == second[1].get_secret_value() == value
+    assert (first[2], second[2]) == (0, 1)
+    assert value not in str(repo.audit.call_args_list)
+    assert [call.args[1:3] for call in repo.audit.call_args_list] == [
+        ("secrets.kv.create", "started"), ("secrets.kv.create", "success"),
+        ("secrets.kv.update", "started"), ("secrets.kv.update", "success"),
+    ]
+
+
+@pytest.mark.parametrize("role,header", [("operator", CSRF), ("auditor", CSRF), ("admin", "invalid")])
+def test_service_secret_writes_require_admin_and_csrf(role, header):
+    client, _, vault = make_client(role)
+    vault.service_secret_names.return_value = ["store-smtp"]
+    path = PREFIX + "/secrets/kv"
+    headers = {"X-CSRF-Token": header}
+    with client:
+        assert client.get(path).status_code == 200
+        assert client.post(path, headers=headers, json={"name": "store-smtp", "value": "synthetic"}).status_code == 403
+        assert client.patch(path + "/store-smtp", headers=headers, json={"value": "synthetic", "expected_version": 1}).status_code == 403
+    vault.write_service_secret.assert_not_called()
+
+
+def test_conflicting_service_secret_write_and_invalid_name_are_safe():
+    client, repo, vault = make_client()
+    value = uuid4().hex
+    vault.write_service_secret.side_effect = VaultVersionConflict(value)
+    path = PREFIX + "/secrets/kv"
+    headers = {"X-CSRF-Token": CSRF}
+    with client:
+        rejected = client.post(path, headers=headers, json={"name": "../other", "value": value})
+        assert rejected.status_code == 422 and value not in rejected.text
+        existing = client.post(path, headers=headers, json={"name": "store-smtp", "value": value})
+        assert existing.status_code == 409 and existing.json()["code"] == "service_secret_exists"
+        stale = client.patch(path + "/store-smtp", headers=headers, json={"value": value, "expected_version": 1})
+        assert stale.status_code == 409 and stale.json()["code"] == "service_secret_conflict"
+        assert value not in existing.text and value not in stale.text
+    assert vault.write_service_secret.call_count == 2
+    assert value not in str(repo.audit.call_args_list)

@@ -31,3 +31,5 @@
 @media (max-width: 600px) {
   .plan-content { padding: 16px 20px; }
 }
+
+.service-secrets-card { margin: 20px 0; }

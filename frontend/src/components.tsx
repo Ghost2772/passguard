@@ -25,8 +25,8 @@ export function Alert({ children, tone = 'error' }: { children: ReactNode; tone?
 export function PageTitle({ eyebrow, title, children, action }: { eyebrow: string; title: string; children: ReactNode; action?: ReactNode }) {
   return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{children}</p></div>{action}</div>;
 }
-export function Empty({ icon, title, children, action }: { icon?: ReactNode; title: string; children: ReactNode; action?: ReactNode }) {
-  return <div className="empty-state">{icon && <span className="empty-icon">{icon}</span>}<h3>{title}</h3><p>{children}</p>{action}</div>;
+export function Empty({ icon, title, children, action }: { icon?: ReactNode; title: string; children?: ReactNode; action?: ReactNode }) {
+  return <div className="empty-state">{icon && <span className="empty-icon">{icon}</span>}<h3>{title}</h3>{children && <p>{children}</p>}{action}</div>;
 }
 export function Loading({ label = 'Загружаем данные…' }: { label?: string }) {
   return <div className="loading-state" role="status"><LoaderCircle size={23} className="spin" /><span>{label}</span></div>;

@@ -5,13 +5,16 @@ import { ApiError, errorMessage } from '../api';
 import { useAuth } from '../auth';
 import type { RotationAttempt } from '../App';
 import { Alert, Badge, Button, dateTime, ErrorState, Loading, Modal, PageTitle, period, Step, useResource } from '../components';
-import type { Operation, RotationReason, RotationResponse, Secret } from '../types';
+import type { Operation, RotationReason, RotationResponse, Secret, ServiceSecretList } from '../types';
 import { reasonNames } from '../types';
+import { ServiceSecrets } from './ServiceSecrets';
 
 export function SecretsPage({ attempt, onAttempt }: { attempt: RotationAttempt | null; onAttempt: (value: RotationAttempt) => void }) {
   const { api, user, notify } = useAuth();
   const load = useCallback((signal: AbortSignal) => api.request<{ items: Secret[] }>('/secrets', { signal }), [api]);
   const state = useResource(load);
+  const loadServices = useCallback((signal: AbortSignal) => api.request<ServiceSecretList>('/secrets/kv', { signal }), [api]);
+  const services = useResource(loadServices);
   const [modal, setModal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -58,13 +61,14 @@ export function SecretsPage({ attempt, onAttempt }: { attempt: RotationAttempt |
     finally { setChecking(false); }
   }
   return <>
-    <PageTitle eyebrow="ЗАЩИЩЁННОЕ ХРАНИЛИЩЕ" title="Секреты" action={<Button variant="secondary" busy={state.loading} onClick={state.reload}><RefreshCw size={16} />Обновить</Button>}>Учётные данные и порядок их замены.</PageTitle>
+    <PageTitle eyebrow="ЗАЩИЩЁННОЕ ХРАНИЛИЩЕ" title="Секреты" action={<Button variant="secondary" busy={state.loading || services.loading} onClick={() => { state.reload(); services.reload(); }}><RefreshCw size={16} />Обновить</Button>}>Учётные данные и порядок их замены.</PageTitle>
     {pending && <Alert tone="info">Результат последней ротации требует проверки. Откройте статус операции, прежде чем запускать новую замену.</Alert>}
     {state.loading && !state.data ? <Loading /> : state.error ? <ErrorState error={state.error} retry={state.reload} /> : state.data?.items.map(secret => <section className="card secret-card" key={secret.id}>
       <div className="secret-heading"><span className="secret-large-icon"><Database size={31} strokeWidth={1.5} /></span><div><div className="section-kicker">ПАРОЛЬ БАЗЫ ДАННЫХ</div><h2>Демонстрационная база</h2><p><code>{secret.id}</code><span className="separator">/</span>PostgreSQL</p></div><Badge tone="green"><ShieldCheck size={13} />Под управлением Vault</Badge></div>
       <div className="secret-properties"><div><span>Учётная запись</span><strong><code>{secret.username}</code></strong></div><div><span>Период замены</span><strong><Clock3 size={17} />{period(secret.rotation_period_seconds)}</strong></div><div><span>Значение пароля</span><strong className="secret-masked"><LockKeyhole size={15} /><span>Не передаётся в панель</span></strong></div></div>
       <div className="secret-actions"><div><h3>Замена без перезапуска потребителя</h3><p>Приложение получает актуальные учётные данные из хранилища.</p></div>{user!.role === 'admin' ? <Button onClick={openRotation}><ArrowDownUp size={17} />{pending ? 'Статус замены' : 'Заменить пароль'}</Button> : <Badge>Замену выполняет администратор</Badge>}</div>
     </section>)}
+    <ServiceSecrets {...services} />
     <div className="two-columns"><section className="card padded-card"><span className="section-icon"><ShieldCheck size={23} /></span><h2>Разделение прав</h2><div className="policy-lines"><Step>Приложение читает свой пароль</Step><Step>Оператор замены не читает значение</Step><Step>Действия фиксируются в журнале</Step></div></section><section className="card padded-card"><span className="section-icon"><Database size={23} /></span><h2>Проверка потребителя</h2><p className="muted">Проверьте, что демонстрационное приложение отвечает после изменения пароля.</p>{demo && <Badge tone={demo === 'ready' ? 'green' : 'warning'} dot>{demo === 'ready' ? 'Приложение доступно' : 'Приложение недоступно'}</Badge>}{user!.role !== 'auditor' && <Button variant="secondary" onClick={checkDemo} busy={checking}>Проверить приложение</Button>}</section></div>
     {modal && attempt && <Modal title={completed ? 'Пароль заменён' : 'Замена пароля'} onClose={() => setModal(false)} busy={busy}>
       {completed ? <><div className="modal-success-icon"><CheckCircle2 size={34} /></div><p>Vault подтвердил замену пароля демонстрационной базы. Можно проверить доступность приложения.</p><div className="operation-reference"><span>Операция</span><code>{attempt.id}</code><span>{attempt.operation?.finished_at && dateTime(attempt.operation.finished_at)}</span></div><div className="modal-footer"><Button onClick={() => setModal(false)}>Готово</Button></div></> : <form onSubmit={rotate} className="form-stack"><p className="modal-description">Пароль <code>demo-db</code> будет изменён в базе данных. Приложение получит новое значение из Vault.</p>

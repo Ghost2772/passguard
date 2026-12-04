@@ -1,10 +1,12 @@
 from enum import Enum
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from passguard.scanner.models import MAX_FINDINGS, ScanResult
+from passguard.vault_client import SERVICE_SECRET_NAME_PATTERN
 
 
 class Role(str, Enum):
@@ -101,6 +103,43 @@ class RotationReason(str, Enum):
 class RotationRequest(StrictModel):
     idempotency_key: UUID
     reason: RotationReason = RotationReason.manual_test
+
+
+ServiceSecretName = Annotated[str, Field(pattern=f"^{SERVICE_SECRET_NAME_PATTERN}$")]
+
+
+class ServiceSecretValue(StrictModel):
+    value: SecretStr
+
+    @field_validator("value")
+    @classmethod
+    def bounded_value(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if not 1 <= len(raw) <= 4096:
+            raise ValueError("Значение должно содержать от 1 до 4096 символов")
+        try:
+            raw.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Значение должно быть текстом в UTF-8") from None
+        return value
+
+
+class CreateServiceSecretRequest(ServiceSecretValue):
+    name: ServiceSecretName
+
+
+class UpdateServiceSecretRequest(ServiceSecretValue):
+    expected_version: int = Field(strict=True, ge=1)
+
+
+class ServiceSecretView(BaseModel):
+    name: ServiceSecretName
+    version: int = Field(ge=1)
+    updated_at: datetime
+
+
+class ServiceSecretListView(BaseModel):
+    items: list[ServiceSecretName]
 
 
 class ScanSummaryView(BaseModel):
